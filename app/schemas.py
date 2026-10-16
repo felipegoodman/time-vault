@@ -1,5 +1,4 @@
 from datetime import datetime
-from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -10,14 +9,14 @@ class StartRequest(BaseModel):
 
 
 class StartResponse(BaseModel):
-    id: UUID
+    id: int
     start_time: datetime
 
 
 class TimeEntryOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
-    id: UUID
+    id: int
     start_time: datetime
     user_id: str
     project_id: str | None

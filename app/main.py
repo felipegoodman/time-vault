@@ -1,7 +1,5 @@
 from contextlib import asynccontextmanager
 from datetime import date, datetime, time, timezone
-from uuid import UUID
-
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, status
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -48,10 +46,9 @@ async def start_tracking(
 
 @router.put("/{entry_id}/stop", response_model=TimeEntryOut)
 async def stop_tracking(
-    entry_id: UUID,
+    entry_id: int,
     db: AsyncSession = Depends(get_db),
 ) -> TimeEntry:
-    # SDD stop by id only; no index on id — may scan hypertable chunks.
     result = await db.execute(select(TimeEntry).where(TimeEntry.id == entry_id))
     entry = result.scalar_one_or_none()
     if entry is None:
