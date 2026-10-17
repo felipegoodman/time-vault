@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
-"""Stress test: bulk insert and query latency against TimescaleDB."""
+"""Stress test and Timescale vs Postgres comparison benchmark."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import csv
+import os
 import random
 import statistics
+import subprocess
 import sys
 import time
+import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from sqlalchemy import func, insert, select, text
+from sqlalchemy import insert, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -22,25 +27,203 @@ if str(ROOT) not in sys.path:
 from app.config import settings  # noqa: E402
 from app.models import TimeEntry  # noqa: E402
 
-# asyncpg/PostgreSQL limit ~32767 bind params; 6 cols * 4500 rows stays under.
-INSERT_SUB_BATCH = 4500
+_SCRIPTS = ROOT / "scripts"
+if str(_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS))
+from benchmark_migrations import REVISION_BASE, REVISION_HEAD  # noqa: E402
 
+INSERT_SUB_BATCH = 4500
 USER_POOL_SIZE = 1000
 PROJECT_POOL_SIZE = 200
+SAMPLE_USER = "user_0000"
+
+DEFAULT_BENCH_TIMESCALE_URL = (
+    "postgresql+asyncpg://timetracker:timetracker@localhost:5434/timetracker"
+)
+DEFAULT_BENCH_POSTGRES_URL = (
+    "postgresql+asyncpg://timetracker:timetracker@localhost:5433/timetracker"
+)
+
+
+@dataclass(frozen=True)
+class BenchmarkQuery:
+    query_id: str
+    description: str
+    sql_common: str | None = None
+    sql_timescale: str | None = None
+    sql_postgres: str | None = None
+
+    def sql_for(self, engine: str) -> str:
+        if self.sql_common is not None:
+            return self.sql_common
+        if engine == "timescale":
+            if self.sql_timescale is None:
+                raise ValueError(f"No timescale SQL for {self.query_id}")
+            return self.sql_timescale
+        if self.sql_postgres is None:
+            raise ValueError(f"No postgres SQL for {self.query_id}")
+        return self.sql_postgres
+
+
+BENCHMARK_QUERIES: list[BenchmarkQuery] = [
+    BenchmarkQuery(
+        query_id="history_7d_limit50",
+        description="Historial 7 dias, limit 50",
+        sql_common="""
+            SELECT id, start_time, user_id, project_id, end_time, duration_seconds
+            FROM time_entries
+            WHERE user_id = :user_id
+              AND start_time >= NOW() - INTERVAL '7 days'
+            ORDER BY start_time DESC
+            LIMIT 50
+        """,
+    ),
+    BenchmarkQuery(
+        query_id="count_user_7d",
+        description="Conteo usuario ultimos 7 dias",
+        sql_common="""
+            SELECT COUNT(*)
+            FROM time_entries
+            WHERE user_id = :user_id
+              AND start_time >= NOW() - INTERVAL '7 days'
+        """,
+    ),
+    BenchmarkQuery(
+        query_id="count_user_all",
+        description="Conteo usuario sin filtro temporal",
+        sql_common="""
+            SELECT COUNT(*)
+            FROM time_entries
+            WHERE user_id = :user_id
+        """,
+    ),
+    BenchmarkQuery(
+        query_id="analytics_daily_6mo",
+        description="Agregacion diaria 6 meses",
+        sql_timescale="""
+            SELECT time_bucket('1 day', start_time) AS day,
+                   COALESCE(SUM(duration_seconds), 0) AS total_seconds
+            FROM time_entries
+            WHERE user_id = :user_id
+              AND start_time >= NOW() - INTERVAL '180 days'
+              AND start_time <= NOW()
+            GROUP BY day
+            ORDER BY day
+        """,
+        sql_postgres="""
+            SELECT date_trunc('day', start_time AT TIME ZONE 'UTC') AS day,
+                   COALESCE(SUM(duration_seconds), 0) AS total_seconds
+            FROM time_entries
+            WHERE user_id = :user_id
+              AND start_time >= NOW() - INTERVAL '180 days'
+              AND start_time <= NOW()
+            GROUP BY day
+            ORDER BY day
+        """,
+    ),
+    BenchmarkQuery(
+        query_id="sum_duration_6mo",
+        description="Suma duration_seconds 6 meses",
+        sql_common="""
+            SELECT COALESCE(SUM(duration_seconds), 0)
+            FROM time_entries
+            WHERE user_id = :user_id
+              AND start_time >= NOW() - INTERVAL '180 days'
+              AND start_time <= NOW()
+        """,
+    ),
+    BenchmarkQuery(
+        query_id="lookup_by_id",
+        description="Lookup por id (simula stop)",
+        sql_common="""
+            SELECT *
+            FROM time_entries
+            WHERE id = (SELECT id FROM time_entries LIMIT 1)
+        """,
+    ),
+]
+
+
+@dataclass
+class CsvRow:
+    run_id: str
+    timestamp: str
+    engine: str
+    rows: int
+    metric: str
+    value: str
+    unit: str
+    median_ms: str
+    description: str
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Time Tracker benchmark")
+    parser.add_argument(
+        "--db",
+        choices=("timescale", "postgres", "both"),
+        default="timescale",
+        help="Benchmark database target (bench compose services on 5434/5433)",
+    )
     parser.add_argument("--rows", type=int, default=5_000_000)
     parser.add_argument("--chunk-size", type=int, default=50_000)
     parser.add_argument("--truncate", action="store_true", help="TRUNCATE time_entries")
     parser.add_argument(
+        "--migrate",
+        action="store_true",
+        help="Run Alembic migrations for the selected engine before benchmark",
+    )
+    parser.add_argument(
         "--compress",
         action="store_true",
-        help="Manually compress chunks older than 30 days before query benchmarks",
+        help="Compress chunks older than 30 days (timescale only)",
     )
     parser.add_argument("--query-runs", type=int, default=5)
+    parser.add_argument("--seed", type=int, default=None, help="Random seed for data")
+    parser.add_argument(
+        "--database-url",
+        default=None,
+        help="Override DATABASE_URL (ignores --db URL mapping)",
+    )
+    parser.add_argument(
+        "--csv-out",
+        default=None,
+        help="CSV output path (default: results/benchmark_compare_<ts>.csv for --db both)",
+    )
     return parser.parse_args()
+
+
+def bench_url(engine: str) -> str:
+    if engine == "timescale":
+        return settings.bench_timescale_url
+    return settings.bench_postgres_url
+
+
+def run_migrations(database_url: str, engine: str) -> None:
+    revision = REVISION_HEAD if engine == "timescale" else REVISION_BASE
+    print(f"Running alembic upgrade {revision} ({engine})...")
+    env = {**os.environ, "DATABASE_URL": database_url}
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "alembic",
+            "-c",
+            "migrations/alembic.ini",
+            "upgrade",
+            revision,
+        ],
+        cwd=ROOT,
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        print(result.stdout)
+        print(result.stderr, file=sys.stderr)
+        raise SystemExit(f"Alembic upgrade failed for {engine}")
+    print(result.stdout)
 
 
 def generate_rows(count: int) -> list[dict]:
@@ -105,66 +288,74 @@ async def compress_old_chunks(session: AsyncSession) -> None:
     print(f"Compressed {compressed} chunk(s).")
 
 
-async def history_query(session: AsyncSession, user_id: str) -> None:
-    now = datetime.now(timezone.utc)
-    start = now - timedelta(days=7)
-    stmt = (
-        select(TimeEntry)
-        .where(TimeEntry.user_id == user_id)
-        .where(TimeEntry.start_time >= start)
-        .order_by(TimeEntry.start_time.desc())
-        .limit(50)
-    )
-    await session.execute(stmt)
+async def run_sql(session: AsyncSession, sql: str, params: dict) -> None:
+    await session.execute(text(sql), params)
 
 
-async def analytics_query(session: AsyncSession, user_id: str) -> None:
-    now = datetime.now(timezone.utc)
-    start = now - timedelta(days=180)
-    day_bucket = func.time_bucket(
-        text("INTERVAL '1 day'"),
-        TimeEntry.start_time,
-    ).label("day")
-    stmt = (
-        select(
-            day_bucket,
-            func.coalesce(func.sum(TimeEntry.duration_seconds), 0),
-        )
-        .where(TimeEntry.user_id == user_id)
-        .where(TimeEntry.start_time >= start)
-        .where(TimeEntry.start_time <= now)
-        .group_by(day_bucket)
-        .order_by(day_bucket)
-    )
-    await session.execute(stmt)
-
-
-async def measure_latency_ms(
+async def measure_sql_median_ms(
     session: AsyncSession,
-    coro_factory,
+    sql: str,
+    params: dict,
     runs: int,
 ) -> float:
-    await coro_factory(session)
+    await run_sql(session, sql, params)
     timings: list[float] = []
     for _ in range(runs):
         t0 = time.perf_counter()
-        await coro_factory(session)
+        await run_sql(session, sql, params)
         timings.append((time.perf_counter() - t0) * 1000)
     return statistics.median(timings)
 
 
-async def main() -> None:
-    args = parse_args()
-    engine = create_async_engine(settings.database_url, pool_pre_ping=True)
-    async_session = async_sessionmaker(engine, expire_on_commit=False)
+async def count_rows(session: AsyncSession) -> int:
+    result = await session.execute(text("SELECT COUNT(*) FROM time_entries"))
+    return int(result.scalar_one())
 
-    sample_user = "user_0000"
 
-    print(f"Generating {args.rows:,} rows in memory...")
-    gen_t0 = time.perf_counter()
-    rows = generate_rows(args.rows)
-    gen_elapsed = time.perf_counter() - gen_t0
-    print(f"Generation time: {gen_elapsed:.2f}s")
+@dataclass
+class EngineRunResult:
+    engine: str
+    rows: list[CsvRow]
+    query_medians: dict[str, float]
+
+
+async def run_engine_benchmark(
+    engine_name: str,
+    database_url: str,
+    args: argparse.Namespace,
+    run_id: str,
+    ts: str,
+    shared_rows: list[dict] | None,
+) -> EngineRunResult:
+    if args.migrate:
+        run_migrations(database_url, engine_name)
+
+    if args.compress and engine_name != "timescale":
+        print("Warning: --compress ignored for postgres engine.")
+
+    async_engine = create_async_engine(database_url, pool_pre_ping=True)
+    async_session = async_sessionmaker(async_engine, expire_on_commit=False)
+
+    csv_rows: list[CsvRow] = []
+    query_medians: dict[str, float] = {}
+
+    print(f"\n=== Engine: {engine_name} ({database_url}) ===")
+
+    if shared_rows is None:
+        print(f"Generating {args.rows:,} rows in memory...")
+        gen_t0 = time.perf_counter()
+        rows = generate_rows(args.rows)
+        gen_elapsed = time.perf_counter() - gen_t0
+        print(f"Generation time: {gen_elapsed:.2f}s")
+        csv_rows.append(
+            CsvRow(
+                run_id, ts, engine_name, args.rows,
+                "data_generation_seconds", f"{gen_elapsed:.4f}", "seconds", "", ""
+            )
+        )
+    else:
+        rows = shared_rows
+        print(f"Reusing {len(rows):,} pre-generated rows.")
 
     async with async_session() as session:
         if args.truncate:
@@ -172,35 +363,157 @@ async def main() -> None:
             await truncate_table(session)
 
         print(
-            f"Bulk insert: {args.rows:,} rows in chunks of {args.chunk_size:,} "
+            f"Bulk insert: {len(rows):,} rows in chunks of {args.chunk_size:,} "
             f"(sub-batches of {INSERT_SUB_BATCH:,})..."
         )
         insert_elapsed = await bulk_insert(session, rows, args.chunk_size)
-        rps = args.rows / insert_elapsed if insert_elapsed > 0 else 0
+        rps = len(rows) / insert_elapsed if insert_elapsed > 0 else 0
         print(f"Total insert time: {insert_elapsed:.2f}s ({rps:,.0f} rows/s)")
+        csv_rows.append(
+            CsvRow(
+                run_id, ts, engine_name, args.rows,
+                "bulk_insert_seconds", f"{insert_elapsed:.4f}", "seconds", "", ""
+            )
+        )
+        csv_rows.append(
+            CsvRow(
+                run_id, ts, engine_name, args.rows,
+                "bulk_insert_rows_per_sec", f"{rps:.2f}", "rows_per_sec", "", ""
+            )
+        )
 
-        if args.compress:
+        row_count = await count_rows(session)
+        csv_rows.append(
+            CsvRow(
+                run_id, ts, engine_name, args.rows,
+                "row_count", str(row_count), "count", "", ""
+            )
+        )
+
+        if args.compress and engine_name == "timescale":
             await compress_old_chunks(session)
 
-        history_ms = await measure_latency_ms(
-            session,
-            lambda s: history_query(s, sample_user),
-            args.query_runs,
+        params = {"user_id": SAMPLE_USER}
+        for bq in BENCHMARK_QUERIES:
+            sql = bq.sql_for(engine_name)
+            median_ms = await measure_sql_median_ms(
+                session, sql, params, args.query_runs
+            )
+            query_medians[bq.query_id] = median_ms
+            print(f"  {bq.query_id}: {median_ms:.2f} ms")
+            csv_rows.append(
+                CsvRow(
+                    run_id, ts, engine_name, args.rows,
+                    bq.query_id, "", "ms", f"{median_ms:.4f}", bq.description
+                )
+            )
+
+    await async_engine.dispose()
+    return EngineRunResult(engine_name, csv_rows, query_medians)
+
+
+def write_csv(path: Path, rows: list[CsvRow]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(
+            [
+                "run_id",
+                "timestamp",
+                "engine",
+                "rows",
+                "metric",
+                "value",
+                "unit",
+                "median_ms",
+                "description",
+            ]
         )
-        analytics_ms = await measure_latency_ms(
-            session,
-            lambda s: analytics_query(s, sample_user),
-            args.query_runs,
+        for r in rows:
+            writer.writerow(
+                [
+                    r.run_id,
+                    r.timestamp,
+                    r.engine,
+                    r.rows,
+                    r.metric,
+                    r.value,
+                    r.unit,
+                    r.median_ms,
+                    r.description,
+                ]
+            )
+    print(f"\nWrote CSV: {path}")
+
+
+def print_comparison(
+    timescale: dict[str, float],
+    postgres: dict[str, float],
+) -> None:
+    print("\n=== Comparison (postgres_ms / timescale_ms) ===")
+    print(f"{'metric':<28} {'timescale_ms':>14} {'postgres_ms':>14} {'ratio':>10}")
+    for key in sorted(set(timescale) | set(postgres)):
+        ts_ms = timescale.get(key, 0.0)
+        pg_ms = postgres.get(key, 0.0)
+        ratio = pg_ms / ts_ms if ts_ms > 0 else float("inf")
+        print(f"{key:<28} {ts_ms:>14.2f} {pg_ms:>14.2f} {ratio:>10.2f}x")
+
+
+async def async_main() -> None:
+    args = parse_args()
+    if args.seed is not None:
+        random.seed(args.seed)
+
+    run_id = str(uuid.uuid4())
+    ts = datetime.now(timezone.utc).isoformat()
+
+    engines: list[str]
+    if args.db == "both":
+        engines = ["timescale", "postgres"]
+    else:
+        engines = [args.db]
+
+    all_csv: list[CsvRow] = []
+    results: dict[str, EngineRunResult] = {}
+    shared_rows: list[dict] | None = None
+
+    if len(engines) > 1:
+        print(f"Generating {args.rows:,} rows once for fair comparison...")
+        gen_t0 = time.perf_counter()
+        shared_rows = generate_rows(args.rows)
+        gen_elapsed = time.perf_counter() - gen_t0
+        print(f"Generation time: {gen_elapsed:.2f}s")
+        all_csv.append(
+            CsvRow(
+                run_id, ts, "shared", args.rows,
+                "data_generation_seconds", f"{gen_elapsed:.4f}", "seconds", "", ""
+            )
         )
 
-    await engine.dispose()
+    for engine_name in engines:
+        url = args.database_url or bench_url(engine_name)
+        result = await run_engine_benchmark(
+            engine_name, url, args, run_id, ts, shared_rows
+        )
+        results[engine_name] = result
+        all_csv.extend(result.rows)
 
-    print(f"History query latency (7 days, user={sample_user}): {history_ms:.2f} ms")
-    print(
-        f"Daily analytics latency (6 months, user={sample_user}): "
-        f"{analytics_ms:.2f} ms"
-    )
+    if args.db == "both" and "timescale" in results and "postgres" in results:
+        print_comparison(
+            results["timescale"].query_medians,
+            results["postgres"].query_medians,
+        )
+
+    csv_path = args.csv_out
+    if csv_path is None:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        csv_path = str(ROOT / "results" / f"benchmark_compare_{stamp}.csv")
+    write_csv(Path(csv_path), all_csv)
+
+
+def main() -> None:
+    asyncio.run(async_main())
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

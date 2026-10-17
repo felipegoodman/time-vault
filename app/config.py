@@ -7,6 +7,12 @@ class Settings(BaseSettings):
     database_url: str = (
         "postgresql+asyncpg://timetracker:timetracker@localhost:5432/timetracker"
     )
+    bench_timescale_url: str = (
+        "postgresql+asyncpg://timetracker:timetracker@localhost:5434/timetracker"
+    )
+    bench_postgres_url: str = (
+        "postgresql+asyncpg://timetracker:timetracker@localhost:5433/timetracker"
+    )
 
 
 settings = Settings()
