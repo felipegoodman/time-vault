@@ -65,6 +65,11 @@ class BenchmarkQuery:
         return self.sql_postgres
 
 
+# Month fully outside the 30-day compression window, still inside the 365-day dataset.
+_OLD_MONTH_START = "date_trunc('month', NOW() - INTERVAL '60 days')"
+_OLD_MONTH_END = f"{_OLD_MONTH_START} + INTERVAL '1 month'"
+
+
 BENCHMARK_QUERIES: list[BenchmarkQuery] = [
     BenchmarkQuery(
         query_id="history_7d_limit50",
@@ -144,6 +149,83 @@ BENCHMARK_QUERIES: list[BenchmarkQuery] = [
 ]
 
 
+TIMESCALE_ADVANTAGE_QUERIES: list[BenchmarkQuery] = [
+    BenchmarkQuery(
+        query_id="project_month_all",
+        description="Horas por proyecto en un mes viejo",
+        sql_common=f"""
+            SELECT project_id,
+                   COALESCE(SUM(duration_seconds), 0) AS total_seconds,
+                   COUNT(*) AS entries
+            FROM time_entries
+            WHERE start_time >= {_OLD_MONTH_START}
+              AND start_time < {_OLD_MONTH_END}
+            GROUP BY project_id
+            ORDER BY total_seconds DESC
+        """,
+    ),
+    BenchmarkQuery(
+        query_id="global_daily_6mo",
+        description="Serie diaria global 6 meses",
+        sql_timescale="""
+            SELECT time_bucket('1 day', start_time) AS day,
+                   COUNT(*) AS entries,
+                   COALESCE(SUM(duration_seconds), 0) AS total_seconds
+            FROM time_entries
+            WHERE start_time >= NOW() - INTERVAL '180 days'
+              AND start_time < NOW()
+            GROUP BY day
+            ORDER BY day
+        """,
+        sql_postgres="""
+            SELECT date_trunc('day', start_time AT TIME ZONE 'UTC') AS day,
+                   COUNT(*) AS entries,
+                   COALESCE(SUM(duration_seconds), 0) AS total_seconds
+            FROM time_entries
+            WHERE start_time >= NOW() - INTERVAL '180 days'
+              AND start_time < NOW()
+            GROUP BY day
+            ORDER BY day
+        """,
+    ),
+    BenchmarkQuery(
+        query_id="top_projects_30d",
+        description="Top proyectos ultimos 30 dias",
+        sql_common="""
+            SELECT project_id,
+                   COALESCE(SUM(duration_seconds), 0) AS total_seconds
+            FROM time_entries
+            WHERE start_time >= NOW() - INTERVAL '30 days'
+              AND start_time < NOW()
+            GROUP BY project_id
+            ORDER BY total_seconds DESC
+            LIMIT 20
+        """,
+    ),
+    BenchmarkQuery(
+        query_id="cagg_project_daily_6mo",
+        description="Continuous aggregate diario por proyecto, 6 meses",
+        sql_timescale="""
+            SELECT day, project_id, total_seconds
+            FROM daily_project_totals
+            WHERE day >= NOW() - INTERVAL '180 days'
+              AND day < NOW()
+            ORDER BY day
+        """,
+        sql_postgres="""
+            SELECT date_trunc('day', start_time AT TIME ZONE 'UTC') AS day,
+                   project_id,
+                   COALESCE(SUM(duration_seconds), 0) AS total_seconds
+            FROM time_entries
+            WHERE start_time >= NOW() - INTERVAL '180 days'
+              AND start_time < NOW()
+            GROUP BY 1, 2
+            ORDER BY 1, 2
+        """,
+    ),
+]
+
+
 @dataclass
 class CsvRow:
     run_id: str
@@ -177,6 +259,11 @@ def parse_args() -> argparse.Namespace:
         "--compress",
         action="store_true",
         help="Compress chunks older than 30 days (timescale only)",
+    )
+    parser.add_argument(
+        "--skip-ingest",
+        action="store_true",
+        help="Run queries only. Do not generate, truncate, or insert rows.",
     )
     parser.add_argument("--query-runs", type=int, default=5)
     parser.add_argument("--seed", type=int, default=None, help="Random seed for data")
@@ -274,6 +361,61 @@ async def bulk_insert(
     return time.perf_counter() - t0
 
 
+async def ensure_daily_project_cagg(async_engine, *, refresh: bool) -> None:
+    """Create the continuous aggregate Timescale reads in cagg_project_daily_6mo.
+
+    Timescale requires this DDL and the refresh procedure outside a transaction.
+    """
+    autocommit_engine = async_engine.execution_options(isolation_level="AUTOCOMMIT")
+    async with autocommit_engine.connect() as conn:
+        exists = await conn.execute(
+            text(
+                """
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM timescaledb_information.continuous_aggregates
+                    WHERE view_name = 'daily_project_totals'
+                )
+                """
+            )
+        )
+        already = bool(exists.scalar_one())
+        if not already:
+            print("Creating continuous aggregate daily_project_totals...")
+            await conn.execute(
+                text(
+                    """
+                    CREATE MATERIALIZED VIEW daily_project_totals
+                    WITH (timescaledb.continuous) AS
+                    SELECT time_bucket('1 day', start_time) AS day,
+                           project_id,
+                           SUM(duration_seconds) AS total_seconds,
+                           COUNT(*) AS entries
+                    FROM time_entries
+                    GROUP BY day, project_id
+                    WITH NO DATA
+                    """
+                )
+            )
+        await conn.execute(
+            text(
+                """
+                ALTER MATERIALIZED VIEW daily_project_totals
+                SET (timescaledb.materialized_only = true)
+                """
+            )
+        )
+        if refresh or not already:
+            print("Refreshing continuous aggregate daily_project_totals...")
+            t0 = time.perf_counter()
+            await conn.execute(
+                text(
+                    "CALL refresh_continuous_aggregate('daily_project_totals', NULL, NULL)"
+                )
+            )
+            print(f"Refresh time: {time.perf_counter() - t0:.2f}s")
+
+
 async def compress_old_chunks(session: AsyncSession) -> None:
     result = await session.execute(
         text(
@@ -312,6 +454,33 @@ async def count_rows(session: AsyncSession) -> int:
     return int(result.scalar_one())
 
 
+async def run_query_group(
+    session: AsyncSession,
+    queries: list[BenchmarkQuery],
+    engine_name: str,
+    params: dict,
+    args: argparse.Namespace,
+    run_id: str,
+    ts: str,
+    reported_rows: int,
+    query_medians: dict[str, float],
+    csv_rows: list[CsvRow],
+) -> None:
+    for bq in queries:
+        sql = bq.sql_for(engine_name)
+        median_ms = await measure_sql_median_ms(
+            session, sql, params, args.query_runs
+        )
+        query_medians[bq.query_id] = median_ms
+        print(f"  {bq.query_id}: {median_ms:.2f} ms")
+        csv_rows.append(
+            CsvRow(
+                run_id, ts, engine_name, reported_rows,
+                bq.query_id, "", "ms", f"{median_ms:.4f}", bq.description
+            )
+        )
+
+
 @dataclass
 class EngineRunResult:
     engine: str
@@ -341,7 +510,9 @@ async def run_engine_benchmark(
 
     print(f"\n=== Engine: {engine_name} ({database_url}) ===")
 
-    if shared_rows is None:
+    if args.skip_ingest:
+        print("Skipping data generation and insert.")
+    elif shared_rows is None:
         print(f"Generating {args.rows:,} rows in memory...")
         gen_t0 = time.perf_counter()
         rows = generate_rows(args.rows)
@@ -358,34 +529,38 @@ async def run_engine_benchmark(
         print(f"Reusing {len(rows):,} pre-generated rows.")
 
     async with async_session() as session:
-        if args.truncate:
-            print("Truncating time_entries...")
-            await truncate_table(session)
+        if not args.skip_ingest:
+            if args.truncate:
+                print("Truncating time_entries...")
+                await truncate_table(session)
 
-        print(
-            f"Bulk insert: {len(rows):,} rows in chunks of {args.chunk_size:,} "
-            f"(sub-batches of {INSERT_SUB_BATCH:,})..."
-        )
-        insert_elapsed = await bulk_insert(session, rows, args.chunk_size)
-        rps = len(rows) / insert_elapsed if insert_elapsed > 0 else 0
-        print(f"Total insert time: {insert_elapsed:.2f}s ({rps:,.0f} rows/s)")
-        csv_rows.append(
-            CsvRow(
-                run_id, ts, engine_name, args.rows,
-                "bulk_insert_seconds", f"{insert_elapsed:.4f}", "seconds", "", ""
+            print(
+                f"Bulk insert: {len(rows):,} rows in chunks of {args.chunk_size:,} "
+                f"(sub-batches of {INSERT_SUB_BATCH:,})..."
             )
-        )
-        csv_rows.append(
-            CsvRow(
-                run_id, ts, engine_name, args.rows,
-                "bulk_insert_rows_per_sec", f"{rps:.2f}", "rows_per_sec", "", ""
+            insert_elapsed = await bulk_insert(session, rows, args.chunk_size)
+            rps = len(rows) / insert_elapsed if insert_elapsed > 0 else 0
+            print(f"Total insert time: {insert_elapsed:.2f}s ({rps:,.0f} rows/s)")
+            csv_rows.append(
+                CsvRow(
+                    run_id, ts, engine_name, args.rows,
+                    "bulk_insert_seconds", f"{insert_elapsed:.4f}", "seconds", "", ""
+                )
             )
-        )
+            csv_rows.append(
+                CsvRow(
+                    run_id, ts, engine_name, args.rows,
+                    "bulk_insert_rows_per_sec", f"{rps:.2f}", "rows_per_sec", "", ""
+                )
+            )
 
         row_count = await count_rows(session)
+        reported_rows = row_count if args.skip_ingest else args.rows
+        if args.skip_ingest:
+            print(f"Rows in time_entries: {row_count:,}")
         csv_rows.append(
             CsvRow(
-                run_id, ts, engine_name, args.rows,
+                run_id, ts, engine_name, reported_rows,
                 "row_count", str(row_count), "count", "", ""
             )
         )
@@ -393,20 +568,23 @@ async def run_engine_benchmark(
         if args.compress and engine_name == "timescale":
             await compress_old_chunks(session)
 
+        if engine_name == "timescale":
+            await session.commit()
+            await ensure_daily_project_cagg(
+                async_engine,
+                refresh=not args.skip_ingest,
+            )
+
         params = {"user_id": SAMPLE_USER}
-        for bq in BENCHMARK_QUERIES:
-            sql = bq.sql_for(engine_name)
-            median_ms = await measure_sql_median_ms(
-                session, sql, params, args.query_runs
-            )
-            query_medians[bq.query_id] = median_ms
-            print(f"  {bq.query_id}: {median_ms:.2f} ms")
-            csv_rows.append(
-                CsvRow(
-                    run_id, ts, engine_name, args.rows,
-                    bq.query_id, "", "ms", f"{median_ms:.4f}", bq.description
-                )
-            )
+        await run_query_group(
+            session, BENCHMARK_QUERIES, engine_name, params, args,
+            run_id, ts, reported_rows, query_medians, csv_rows,
+        )
+        print("\n  Consultas donde queremos ver a Timescale ganar:")
+        await run_query_group(
+            session, TIMESCALE_ADVANTAGE_QUERIES, engine_name, params, args,
+            run_id, ts, reported_rows, query_medians, csv_rows,
+        )
 
     await async_engine.dispose()
     return EngineRunResult(engine_name, csv_rows, query_medians)
@@ -450,13 +628,35 @@ def print_comparison(
     timescale: dict[str, float],
     postgres: dict[str, float],
 ) -> None:
-    print("\n=== Comparison (postgres_ms / timescale_ms) ===")
-    print(f"{'metric':<28} {'timescale_ms':>14} {'postgres_ms':>14} {'ratio':>10}")
+    advantage_ids = {q.query_id for q in TIMESCALE_ADVANTAGE_QUERIES}
+    base = {k: v for k, v in timescale.items() if k not in advantage_ids}
+    advantage = {k: v for k, v in timescale.items() if k in advantage_ids}
+    base_postgres = {k: v for k, v in postgres.items() if k not in advantage_ids}
+    advantage_postgres = {k: v for k, v in postgres.items() if k in advantage_ids}
+    _print_comparison_block(
+        "Comparison (postgres_ms / timescale_ms)",
+        base,
+        base_postgres,
+    )
+    _print_comparison_block(
+        "Consultas donde queremos ver a Timescale ganar (postgres_ms / timescale_ms)",
+        advantage,
+        advantage_postgres,
+    )
+
+
+def _print_comparison_block(
+    title: str,
+    timescale: dict[str, float],
+    postgres: dict[str, float],
+) -> None:
+    print(f"\n=== {title} ===")
+    print(f"{'metric':<32} {'timescale_ms':>14} {'postgres_ms':>14} {'ratio':>10}")
     for key in sorted(set(timescale) | set(postgres)):
         ts_ms = timescale.get(key, 0.0)
         pg_ms = postgres.get(key, 0.0)
         ratio = pg_ms / ts_ms if ts_ms > 0 else float("inf")
-        print(f"{key:<28} {ts_ms:>14.2f} {pg_ms:>14.2f} {ratio:>10.2f}x")
+        print(f"{key:<32} {ts_ms:>14.2f} {pg_ms:>14.2f} {ratio:>10.2f}x")
 
 
 async def async_main() -> None:
@@ -473,11 +673,14 @@ async def async_main() -> None:
     else:
         engines = [args.db]
 
+    if args.skip_ingest and args.truncate:
+        print("Warning: --truncate ignored with --skip-ingest.")
+
     all_csv: list[CsvRow] = []
     results: dict[str, EngineRunResult] = {}
     shared_rows: list[dict] | None = None
 
-    if len(engines) > 1:
+    if len(engines) > 1 and not args.skip_ingest:
         print(f"Generating {args.rows:,} rows once for fair comparison...")
         gen_t0 = time.perf_counter()
         shared_rows = generate_rows(args.rows)
