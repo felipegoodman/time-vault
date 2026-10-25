@@ -36,6 +36,8 @@ INSERT_SUB_BATCH = 4500
 USER_POOL_SIZE = 1000
 PROJECT_POOL_SIZE = 200
 SAMPLE_USER = "user_0000"
+# Ephemeral index for --id-index runs (created before queries, dropped after).
+BENCH_ID_INDEX_NAME = "idx_bench_time_entries_id"
 
 DEFAULT_BENCH_TIMESCALE_URL = (
     "postgresql+asyncpg://timetracker:timetracker@localhost:5434/timetracker"
@@ -139,11 +141,22 @@ BENCHMARK_QUERIES: list[BenchmarkQuery] = [
     ),
     BenchmarkQuery(
         query_id="lookup_by_id",
-        description="Lookup por id (simula stop)",
+        description="Lookup by id only (naive stop; scans all hypertable chunks)",
         sql_common="""
             SELECT *
             FROM time_entries
             WHERE id = (SELECT id FROM time_entries LIMIT 1)
+        """,
+    ),
+    BenchmarkQuery(
+        query_id="lookup_by_start_time_and_id",
+        description="Lookup by PK (start_time, id) — recommended stop after /start",
+        sql_common="""
+            SELECT *
+            FROM time_entries
+            WHERE (start_time, id) = (
+                SELECT start_time, id FROM time_entries LIMIT 1
+            )
         """,
     ),
 ]
@@ -276,6 +289,14 @@ def parse_args() -> argparse.Namespace:
         "--csv-out",
         default=None,
         help="CSV output path (default: results/benchmark_compare_<ts>.csv for --db both)",
+    )
+    parser.add_argument(
+        "--id-index",
+        action="store_true",
+        help=(
+            "Create idx on time_entries(id) before query timings and drop it after "
+            "(benchmark-only; not applied via Alembic)"
+        ),
     )
     return parser.parse_args()
 
@@ -454,6 +475,31 @@ async def count_rows(session: AsyncSession) -> int:
     return int(result.scalar_one())
 
 
+async def ensure_bench_id_index(session: AsyncSession) -> None:
+    t0 = time.perf_counter()
+    await session.execute(
+        text(
+            f"CREATE INDEX IF NOT EXISTS {BENCH_ID_INDEX_NAME} "
+            "ON time_entries (id)"
+        )
+    )
+    await session.commit()
+    print(f"Benchmark id index ready ({time.perf_counter() - t0:.2f}s).")
+
+
+async def drop_bench_id_index(session: AsyncSession) -> None:
+    await session.execute(text(f"DROP INDEX IF EXISTS {BENCH_ID_INDEX_NAME}"))
+    await session.commit()
+    print("Dropped benchmark id index.")
+
+
+LOOKUP_PARADIGM_NOTE = (
+    "\n  Lookup paradigm (Timescale + compressed chunks):\n"
+    "    id-only          → ChunkAppend over every chunk (ColumnarScan + bloom).\n"
+    "    start_time + id  → PK + partition key; one chunk, index scan (use after /start).\n"
+)
+
+
 async def run_query_group(
     session: AsyncSession,
     queries: list[BenchmarkQuery],
@@ -467,6 +513,8 @@ async def run_query_group(
     csv_rows: list[CsvRow],
 ) -> None:
     for bq in queries:
+        if bq.query_id == "lookup_by_id":
+            print(LOOKUP_PARADIGM_NOTE, end="")
         sql = bq.sql_for(engine_name)
         median_ms = await measure_sql_median_ms(
             session, sql, params, args.query_runs
@@ -575,16 +623,24 @@ async def run_engine_benchmark(
                 refresh=not args.skip_ingest,
             )
 
-        params = {"user_id": SAMPLE_USER}
-        await run_query_group(
-            session, BENCHMARK_QUERIES, engine_name, params, args,
-            run_id, ts, reported_rows, query_medians, csv_rows,
-        )
-        print("\n  Consultas donde queremos ver a Timescale ganar:")
-        await run_query_group(
-            session, TIMESCALE_ADVANTAGE_QUERIES, engine_name, params, args,
-            run_id, ts, reported_rows, query_medians, csv_rows,
-        )
+        if args.id_index:
+            await ensure_bench_id_index(session)
+        try:
+            params = {"user_id": SAMPLE_USER}
+            await run_query_group(
+                session, BENCHMARK_QUERIES, engine_name, params, args,
+                run_id, ts, reported_rows, query_medians, csv_rows,
+            )
+            print(
+                "\n  Queries with wide scans, compression, or continuous aggregates:"
+            )
+            await run_query_group(
+                session, TIMESCALE_ADVANTAGE_QUERIES, engine_name, params, args,
+                run_id, ts, reported_rows, query_medians, csv_rows,
+            )
+        finally:
+            if args.id_index:
+                await drop_bench_id_index(session)
 
     await async_engine.dispose()
     return EngineRunResult(engine_name, csv_rows, query_medians)
@@ -638,10 +694,35 @@ def print_comparison(
         base,
         base_postgres,
     )
+    _print_lookup_paradigm_comparison(timescale, postgres)
     _print_comparison_block(
-        "Consultas donde queremos ver a Timescale ganar (postgres_ms / timescale_ms)",
+        "Queries with wide scans, compression, or continuous aggregates "
+        "(postgres_ms / timescale_ms)",
         advantage,
         advantage_postgres,
+    )
+
+
+def _print_lookup_paradigm_comparison(
+    timescale: dict[str, float],
+    postgres: dict[str, float],
+) -> None:
+    naive = "lookup_by_id"
+    pk = "lookup_by_start_time_and_id"
+    if naive not in timescale or pk not in timescale:
+        return
+    ts_naive = timescale[naive]
+    ts_pk = timescale[pk]
+    pg_naive = postgres.get(naive, 0.0)
+    pg_pk = postgres.get(pk, 0.0)
+    speedup = ts_naive / ts_pk if ts_pk > 0 else float("inf")
+    print("\n=== Lookup paradigm (Timescale) ===")
+    print(
+        f"  {naive}: {ts_naive:.2f} ms  |  {pk}: {ts_pk:.2f} ms  "
+        f"(~{speedup:.0f}x faster with PK + start_time on Timescale)"
+    )
+    print(
+        f"  Same pair on Postgres: {naive} {pg_naive:.2f} ms  |  {pk} {pg_pk:.2f} ms"
     )
 
 
