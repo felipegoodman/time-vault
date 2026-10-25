@@ -39,6 +39,5 @@ class TimeEntry(Base):
 
     __table_args__ = (
         Index("idx_user_time", "user_id", start_time.desc()),
-        # Index("idx_time_entries_id", "id", unique=True), # to speed up updates of end times
         PrimaryKeyConstraint("start_time", "id")
     )
