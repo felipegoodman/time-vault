@@ -1,6 +1,7 @@
 from datetime import date, datetime, time, timedelta, timezone
+from http import HTTPStatus
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -41,8 +42,8 @@ def _span_seconds(start: datetime, end: datetime) -> int:
     return int((end - start).total_seconds())
 
 
-def _unprocessable(detail: str) -> HTTPException:
-    return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=detail)
+def _unprocessable(message: str) -> HTTPException:
+    return HTTPException(status_code=HTTPStatus.UNPROCESSABLE_ENTITY, detail=message)
 
 
 def _target_user_id(current: User, user_id: int | None) -> int:
@@ -50,7 +51,7 @@ def _target_user_id(current: User, user_id: int | None) -> int:
         return current.id
     if not current.is_admin:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
+            status_code=HTTPStatus.FORBIDDEN,
             detail="Cannot view another user's time entries",
         )
     return user_id
@@ -59,10 +60,7 @@ def _target_user_id(current: User, user_id: int | None) -> int:
 async def _require_member(db: AsyncSession, project_id: int, user: User) -> None:
     project = await db.execute(select(Project).where(Project.id == project_id))
     if project.scalar_one_or_none() is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Project not found",
-        )
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail="Project not found")
     membership = await db.execute(
         select(ProjectMember).where(
             ProjectMember.project_id == project_id,
@@ -71,7 +69,7 @@ async def _require_member(db: AsyncSession, project_id: int, user: User) -> None
     )
     if membership.scalar_one_or_none() is None:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
+            status_code=HTTPStatus.FORBIDDEN,
             detail="Not a member of this project",
         )
 
@@ -84,7 +82,7 @@ async def _get_entry(db: AsyncSession, entry_id: int) -> TimeEntry | None:
 def _require_editor(entry: TimeEntry, user: User) -> None:
     if entry.user_id != user.id and not user.is_admin:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
+            status_code=HTTPStatus.FORBIDDEN,
             detail="Cannot edit this time entry",
         )
 
@@ -127,7 +125,7 @@ async def _replace_start(
     return replacement
 
 
-@router.post("/start", response_model=StartResponse, status_code=status.HTTP_201_CREATED)
+@router.post("/start", response_model=StartResponse, status_code=HTTPStatus.CREATED)
 async def start_tracking(
     body: StartRequest,
     db: AsyncSession = Depends(get_db),
@@ -142,7 +140,7 @@ async def start_tracking(
     )
     if open_entry.first() is not None:
         raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
+            status_code=HTTPStatus.CONFLICT,
             detail="Time entry already open",
         )
 
@@ -162,7 +160,7 @@ async def start_tracking(
 @router.get(
     "/active",
     response_model=TimeEntryOut,
-    responses={204: {"description": "No open entry"}},
+    responses={HTTPStatus.NO_CONTENT: {"description": "No open entry"}},
 )
 async def get_active(
     db: AsyncSession = Depends(get_db),
@@ -176,11 +174,11 @@ async def get_active(
     )
     entry = result.scalars().first()
     if entry is None:
-        return Response(status_code=status.HTTP_204_NO_CONTENT)
+        return Response(status_code=HTTPStatus.NO_CONTENT)
     return entry
 
 
-@router.post("/entries", response_model=TimeEntryOut, status_code=status.HTTP_201_CREATED)
+@router.post("/entries", response_model=TimeEntryOut, status_code=HTTPStatus.CREATED)
 async def create_entry(
     body: EntryCreate,
     db: AsyncSession = Depends(get_db),
@@ -231,7 +229,7 @@ async def update_entry(
     entry = await _get_entry(db, entry_id)
     if entry is None:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
+            status_code=HTTPStatus.NOT_FOUND,
             detail="Time entry not found",
         )
     _require_editor(entry, user)
@@ -243,7 +241,7 @@ async def update_entry(
     if entry.end_time is None:
         if interval_fields:
             raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
+                status_code=HTTPStatus.CONFLICT,
                 detail="Open entry only accepts a description change",
             )
         entry.description = description
@@ -295,7 +293,7 @@ async def update_entry(
     return saved
 
 
-@router.delete("/entries/{entry_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/entries/{entry_id}", status_code=HTTPStatus.NO_CONTENT)
 async def delete_entry(
     entry_id: int,
     db: AsyncSession = Depends(get_db),
@@ -304,7 +302,7 @@ async def delete_entry(
     entry = await _get_entry(db, entry_id)
     if entry is None:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
+            status_code=HTTPStatus.NOT_FOUND,
             detail="Time entry not found",
         )
     _require_editor(entry, user)
@@ -331,12 +329,12 @@ async def stop_tracking(
     entry = result.scalar_one_or_none()
     if entry is None:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
+            status_code=HTTPStatus.NOT_FOUND,
             detail="Time entry not found",
         )
     if entry.end_time is not None:
         raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
+            status_code=HTTPStatus.CONFLICT,
             detail="Time entry already stopped",
         )
 

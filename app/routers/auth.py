@@ -1,4 +1,6 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from http import HTTPStatus
+
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -41,7 +43,7 @@ async def ensure_admin_user() -> None:
         await session.commit()
 
 
-@router.post("/register", response_model=UserOut, status_code=status.HTTP_201_CREATED)
+@router.post("/register", response_model=UserOut, status_code=HTTPStatus.CREATED)
 async def register(
     body: RegisterRequest,
     db: AsyncSession = Depends(get_db),
@@ -59,7 +61,7 @@ async def register(
     except IntegrityError:
         await db.rollback()
         raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
+            status_code=HTTPStatus.CONFLICT,
             detail="Email already registered",
         ) from None
     await db.refresh(user)
@@ -75,7 +77,7 @@ async def login(
     user = result.scalar_one_or_none()
     if user is None or not verify_password(body.password, user.password_hash):
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
+            status_code=HTTPStatus.UNAUTHORIZED,
             detail="Invalid email or password",
         )
     return TokenResponse(access_token=create_access_token(user.id, user.is_admin))
