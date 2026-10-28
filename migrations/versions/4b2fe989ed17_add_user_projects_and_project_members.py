@@ -47,11 +47,13 @@ def upgrade() -> None:
     op.alter_column('time_entries', 'user_id',
                existing_type=sa.VARCHAR(length=50),
                type_=sa.BigInteger(),
-               existing_nullable=False)
+               existing_nullable=False,
+               postgresql_using="user_id::bigint")
     op.alter_column('time_entries', 'project_id',
                existing_type=sa.VARCHAR(length=50),
                type_=sa.BigInteger(),
-               nullable=False)
+               nullable=False,
+               postgresql_using="project_id::bigint")
     op.create_foreign_key(op.f('fk_time_entries_project_id_projects'), 'time_entries', 'projects', ['project_id'], ['id'], ondelete='RESTRICT')
     op.create_foreign_key(op.f('fk_time_entries_user_id_users'), 'time_entries', 'users', ['user_id'], ['id'], ondelete='RESTRICT')
     # ### end Alembic commands ###
