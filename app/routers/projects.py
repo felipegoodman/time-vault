@@ -1,4 +1,6 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from http import HTTPStatus
+
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,10 +17,7 @@ async def _get_project(db: AsyncSession, project_id: int) -> Project:
     result = await db.execute(select(Project).where(Project.id == project_id))
     project = result.scalar_one_or_none()
     if project is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Project not found",
-        )
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail="Project not found")
     return project
 
 
@@ -36,7 +35,7 @@ async def _require_member_or_admin(
     )
     if result.scalar_one_or_none() is None:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
+            status_code=HTTPStatus.FORBIDDEN,
             detail="Not a member of this project",
         )
     return project
@@ -60,7 +59,7 @@ async def list_projects(
     return list(result.scalars().all())
 
 
-@router.post("", response_model=ProjectOut, status_code=status.HTTP_201_CREATED)
+@router.post("", response_model=ProjectOut, status_code=HTTPStatus.CREATED)
 async def create_project(
     body: ProjectCreate,
     db: AsyncSession = Depends(get_db),
@@ -73,7 +72,7 @@ async def create_project(
     except IntegrityError:
         await db.rollback()
         raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
+            status_code=HTTPStatus.CONFLICT,
             detail="Project name already exists",
         ) from None
     await db.refresh(project)
@@ -98,7 +97,7 @@ async def update_project(
     except IntegrityError:
         await db.rollback()
         raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
+            status_code=HTTPStatus.CONFLICT,
             detail="Project name already exists",
         ) from None
     await db.refresh(project)
@@ -124,7 +123,7 @@ async def list_members(
 @router.post(
     "/{project_id}/members",
     response_model=UserOut,
-    status_code=status.HTTP_201_CREATED,
+    status_code=HTTPStatus.CREATED,
 )
 async def add_member(
     project_id: int,
@@ -136,17 +135,14 @@ async def add_member(
     result = await db.execute(select(User).where(User.id == body.user_id))
     member_user = result.scalar_one_or_none()
     if member_user is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="User not found",
-        )
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail="User not found")
     db.add(ProjectMember(project_id=project_id, user_id=body.user_id))
     try:
         await db.commit()
     except IntegrityError:
         await db.rollback()
         raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
+            status_code=HTTPStatus.CONFLICT,
             detail="User is already a member",
         ) from None
     return member_user
@@ -154,7 +150,7 @@ async def add_member(
 
 @router.delete(
     "/{project_id}/members/{user_id}",
-    status_code=status.HTTP_204_NO_CONTENT,
+    status_code=HTTPStatus.NO_CONTENT,
 )
 async def remove_member(
     project_id: int,
@@ -171,9 +167,6 @@ async def remove_member(
     )
     membership = result.scalar_one_or_none()
     if membership is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Member not found",
-        )
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail="Member not found")
     await db.delete(membership)
     await db.commit()

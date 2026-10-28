@@ -1,10 +1,11 @@
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.database import engine
-from app.envelope import EnvelopeMiddleware
+from app.responses import ApiResponseMiddleware, http_error, validation_error
 from app.routers.auth import ensure_admin_user, router as auth_router, users_router
 from app.routers.projects import router as projects_router
 from app.routers.track import router as track_router
@@ -19,7 +20,9 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Time Tracker", lifespan=lifespan)
-app.add_middleware(EnvelopeMiddleware)
+app.add_exception_handler(HTTPException, http_error)
+app.add_exception_handler(RequestValidationError, validation_error)
+app.add_middleware(ApiResponseMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
