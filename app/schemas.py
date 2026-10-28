@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
@@ -81,4 +81,30 @@ class HistoryResponse(BaseModel):
 
 class DailyAnalyticsItem(BaseModel):
     day: datetime
+    total_seconds: int
+
+
+class StopRequest(BaseModel):
+    description: str | None = None
+
+
+class EntryCreate(BaseModel):
+    project_id: int
+    start_time: datetime
+    description: str | None = None
+    duration_seconds: int | None = None
+    end_time: datetime | None = None
+
+
+class EntryPatch(BaseModel):
+    description: str | None = None
+    start_time: datetime | None = None
+    end_time: datetime | None = None
+    duration_seconds: int | None = None
+
+
+class AnalyticsItem(BaseModel):
+    day: date
+    project_id: int
+    user_id: int
     total_seconds: int
