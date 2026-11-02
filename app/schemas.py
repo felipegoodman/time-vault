@@ -30,22 +30,49 @@ class UserOut(BaseModel):
     is_admin: bool
 
 
+class PasswordChangeRequest(BaseModel):
+    current_password: str = Field(..., min_length=1)
+    new_password: str = Field(..., min_length=8, max_length=72)
+
+
+class ClientCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=200)
+    description: str | None = None
+
+
+class ClientUpdate(BaseModel):
+    name: str | None = Field(None, min_length=1, max_length=200)
+    description: str | None = None
+
+
+class ClientOut(BaseModel):
+    id: int
+    name: str
+    description: str | None
+    archived_at: datetime | None
+    project_count: int
+
+
 class ProjectCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=200)
     description: str | None = None
+    client_id: int
 
 
 class ProjectUpdate(BaseModel):
     name: str | None = Field(None, min_length=1, max_length=200)
     description: str | None = None
+    client_id: int | None = None
 
 
 class ProjectOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
     id: int
     name: str
     description: str | None
+    client_id: int
+    client_name: str
+    archived_at: datetime | None
+    has_time_entries: bool
 
 
 class MemberAdd(BaseModel):
