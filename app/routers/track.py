@@ -365,8 +365,8 @@ async def stop_tracking(
 async def get_history(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
-    limit: int = Query(50, ge=1, le=500),
-    offset: int = Query(0, ge=0),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=500),
     user_id: int | None = None,
     project_id: int | None = None,
     start_date: date | None = None,
@@ -382,11 +382,12 @@ async def get_history(
     if end_date is not None:
         stmt = stmt.where(TimeEntry.start_time <= _date_to_end(end_date))
 
-    stmt = stmt.order_by(TimeEntry.start_time.desc()).limit(limit).offset(offset)
+    offset = (page - 1) * page_size
+    stmt = stmt.order_by(TimeEntry.start_time.desc()).limit(page_size).offset(offset)
 
     result = await db.execute(stmt)
     items = list(result.scalars().all())
-    return HistoryResponse(items=items, limit=limit, offset=offset)
+    return HistoryResponse(items=items, page=page, page_size=page_size)
 
 
 @router.get("/analytics", response_model=list[AnalyticsItem])

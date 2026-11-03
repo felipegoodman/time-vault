@@ -102,8 +102,8 @@ class TimeEntryOut(BaseModel):
 
 class HistoryResponse(BaseModel):
     items: list[TimeEntryOut]
-    limit: int
-    offset: int
+    page: int
+    page_size: int
 
 
 class DailyAnalyticsItem(BaseModel):
