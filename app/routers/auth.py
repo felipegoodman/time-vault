@@ -1,6 +1,6 @@
 from http import HTTPStatus
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -8,7 +8,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.database import async_session_factory, get_db
 from app.models import User
-from app.schemas import LoginRequest, RegisterRequest, TokenResponse, UserOut
+from app.schemas import (
+    LoginRequest,
+    PasswordChangeRequest,
+    RegisterRequest,
+    TokenResponse,
+    UserOut,
+)
 from app.security import (
     create_access_token,
     get_current_user,
@@ -86,6 +92,22 @@ async def login(
 @users_router.get("/me", response_model=UserOut)
 async def get_me(user: User = Depends(get_current_user)) -> User:
     return user
+
+
+@users_router.post("/me/password", status_code=HTTPStatus.NO_CONTENT)
+async def change_password(
+    body: PasswordChangeRequest,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> Response:
+    if not verify_password(body.current_password, user.password_hash):
+        raise HTTPException(
+            status_code=HTTPStatus.UNAUTHORIZED,
+            detail="Current password is incorrect",
+        )
+    user.password_hash = hash_password(body.new_password)
+    await db.commit()
+    return Response(status_code=HTTPStatus.NO_CONTENT)
 
 
 @users_router.get("", response_model=list[UserOut])

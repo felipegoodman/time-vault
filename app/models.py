@@ -7,10 +7,11 @@ from sqlalchemy import (
     Identity,
     Index,
     Integer,
+    MetaData,
     PrimaryKeyConstraint,
     String,
     Text,
-    MetaData
+    text,
 )
 from sqlalchemy.dialects.postgresql import TIMESTAMP
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -43,15 +44,67 @@ class User(Base):
     time_entries: Mapped[list["TimeEntry"]] = relationship(back_populates="user")
 
 
+class Client(Base):
+    __tablename__ = "clients"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    archived_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True),
+        nullable=True,
+    )
+
+    projects: Mapped[list["Project"]] = relationship(
+        back_populates="client",
+        passive_deletes=True,
+    )
+
+    __table_args__ = (
+        Index(
+            "uq_clients_name_active",
+            "name",
+            unique=True,
+            postgresql_where=text("archived_at IS NULL"),
+        ),
+    )
+
+
 class Project(Base):
     __tablename__ = "projects"
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
-    name: Mapped[str] = mapped_column(String(200), unique=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    client_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("clients.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    archived_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True),
+        nullable=True,
+    )
 
-    members: Mapped[list["ProjectMember"]] = relationship(back_populates="project")
-    time_entries: Mapped[list["TimeEntry"]] = relationship(back_populates="project")
+    client: Mapped["Client"] = relationship(back_populates="projects")
+    members: Mapped[list["ProjectMember"]] = relationship(
+        back_populates="project",
+        passive_deletes=True,
+    )
+    time_entries: Mapped[list["TimeEntry"]] = relationship(
+        back_populates="project",
+        passive_deletes=True,
+    )
+
+    __table_args__ = (
+        Index(
+            "uq_projects_client_id_name_active",
+            "client_id",
+            "name",
+            unique=True,
+            postgresql_where=text("archived_at IS NULL"),
+        ),
+    )
 
 
 class ProjectMember(Base):

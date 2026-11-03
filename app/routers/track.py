@@ -57,9 +57,10 @@ def _target_user_id(current: User, user_id: int | None) -> int:
     return user_id
 
 
-async def _require_member(db: AsyncSession, project_id: int, user: User) -> None:
-    project = await db.execute(select(Project).where(Project.id == project_id))
-    if project.scalar_one_or_none() is None:
+async def _require_member(db: AsyncSession, project_id: int, user: User) -> Project:
+    result = await db.execute(select(Project).where(Project.id == project_id))
+    project = result.scalar_one_or_none()
+    if project is None:
         raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail="Project not found")
     membership = await db.execute(
         select(ProjectMember).where(
@@ -71,6 +72,15 @@ async def _require_member(db: AsyncSession, project_id: int, user: User) -> None
         raise HTTPException(
             status_code=HTTPStatus.FORBIDDEN,
             detail="Not a member of this project",
+        )
+    return project
+
+
+def _reject_archived(project: Project) -> None:
+    if project.archived_at is not None:
+        raise HTTPException(
+            status_code=HTTPStatus.CONFLICT,
+            detail="Project is archived",
         )
 
 
@@ -131,7 +141,8 @@ async def start_tracking(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> StartResponse:
-    await _require_member(db, body.project_id, user)
+    project = await _require_member(db, body.project_id, user)
+    _reject_archived(project)
     open_entry = await db.execute(
         select(TimeEntry.id).where(
             TimeEntry.user_id == user.id,
@@ -203,7 +214,8 @@ async def create_entry(
             raise _unprocessable("end_time must be after start_time")
         duration_seconds = _span_seconds(start_time, end_time)
 
-    await _require_member(db, body.project_id, user)
+    project = await _require_member(db, body.project_id, user)
+    _reject_archived(project)
     entry = TimeEntry(
         start_time=start_time,
         end_time=end_time,
@@ -353,8 +365,8 @@ async def stop_tracking(
 async def get_history(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
-    limit: int = Query(50, ge=1, le=500),
-    offset: int = Query(0, ge=0),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=500),
     user_id: int | None = None,
     project_id: int | None = None,
     start_date: date | None = None,
@@ -370,11 +382,12 @@ async def get_history(
     if end_date is not None:
         stmt = stmt.where(TimeEntry.start_time <= _date_to_end(end_date))
 
-    stmt = stmt.order_by(TimeEntry.start_time.desc()).limit(limit).offset(offset)
+    offset = (page - 1) * page_size
+    stmt = stmt.order_by(TimeEntry.start_time.desc()).limit(page_size).offset(offset)
 
     result = await db.execute(stmt)
     items = list(result.scalars().all())
-    return HistoryResponse(items=items, limit=limit, offset=offset)
+    return HistoryResponse(items=items, page=page, page_size=page_size)
 
 
 @router.get("/analytics", response_model=list[AnalyticsItem])
