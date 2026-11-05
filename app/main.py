@@ -9,6 +9,7 @@ from app.responses import ApiResponseMiddleware, http_error, validation_error
 from app.routers.auth import ensure_admin_user, router as auth_router, users_router
 from app.routers.clients import router as clients_router
 from app.routers.projects import router as projects_router
+from app.routers.reports import router as reports_router
 from app.routers.track import router as track_router
 from app.routers.ws import router as ws_router
 
@@ -38,5 +39,6 @@ app.include_router(auth_router)
 app.include_router(users_router)
 app.include_router(clients_router)
 app.include_router(projects_router)
+app.include_router(reports_router)
 app.include_router(track_router)
 app.include_router(ws_router)

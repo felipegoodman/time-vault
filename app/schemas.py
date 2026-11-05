@@ -135,3 +135,13 @@ class AnalyticsItem(BaseModel):
     project_id: int
     user_id: int
     total_seconds: int
+
+
+class ReportEntryOut(BaseModel):
+    id: int
+    description: str | None
+    project_name: str
+    client_name: str
+    start_time: datetime
+    end_time: datetime
+    duration_seconds: int
