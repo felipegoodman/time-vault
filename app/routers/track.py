@@ -5,6 +5,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.date_ranges import validate_inclusive_date_range
 from app.database import get_db
 from app.models import Project, ProjectMember, TimeEntry, User
 from app.realtime import hub
@@ -372,6 +373,11 @@ async def get_history(
     start_date: date | None = None,
     end_date: date | None = None,
 ) -> HistoryResponse:
+    if start_date is not None and end_date is not None:
+        validate_inclusive_date_range(start_date, end_date)
+    elif end_date is not None and end_date > date.today():
+        raise _unprocessable("end_date cannot be after today")
+
     target_user_id = _target_user_id(user, user_id)
     stmt = select(TimeEntry).where(TimeEntry.user_id == target_user_id)
 
@@ -399,8 +405,7 @@ async def analytics(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> list[AnalyticsItem]:
-    if end_date < start_date:
-        raise _unprocessable("end_date must be on or after start_date")
+    validate_inclusive_date_range(start_date, end_date)
 
     day_bucket = func.time_bucket(
         text("INTERVAL '1 day'"),
@@ -451,6 +456,8 @@ async def daily_analytics(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> list[DailyAnalyticsItem]:
+    validate_inclusive_date_range(start_date, end_date)
+
     target_user_id = _target_user_id(user, user_id)
     day_bucket = func.time_bucket(
         text("INTERVAL '1 day'"),

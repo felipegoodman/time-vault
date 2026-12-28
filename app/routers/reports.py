@@ -1,10 +1,11 @@
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from http import HTTPStatus
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.date_ranges import validate_inclusive_date_range
 from app.database import get_db
 from app.models import Client, Project, TimeEntry, User
 from app.schemas import ReportEntryOut
@@ -42,6 +43,7 @@ async def time_entry_report(
 ) -> list[ReportEntryOut]:
     start = _as_utc(start)
     end = _as_utc(end)
+    validate_inclusive_date_range(start.date(), end.date())
     if end < start:
         raise HTTPException(
             status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
