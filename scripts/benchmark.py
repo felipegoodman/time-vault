@@ -9,7 +9,6 @@ import random
 import statistics
 import sys
 import time
-import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -23,7 +22,7 @@ if str(ROOT) not in sys.path:
 from app.config import settings  # noqa: E402
 from app.models import TimeEntry  # noqa: E402
 
-# asyncpg/PostgreSQL limit ~32767 bind params; 7 cols * 4500 rows stays under.
+# asyncpg/PostgreSQL limit ~32767 bind params; 6 cols * 4500 rows stays under.
 INSERT_SUB_BATCH = 4500
 
 USER_POOL_SIZE = 1000
@@ -62,7 +61,6 @@ def generate_rows(count: int) -> list[dict]:
         rows.append(
             {
                 "start_time": start_time,
-                "id": uuid.uuid4(),
                 "user_id": random.choice(users),
                 "project_id": random.choice(projects),
                 "end_time": end_time,
@@ -74,7 +72,7 @@ def generate_rows(count: int) -> list[dict]:
 
 
 async def truncate_table(session: AsyncSession) -> None:
-    await session.execute(text("TRUNCATE time_entries"))
+    await session.execute(text("TRUNCATE time_entries RESTART IDENTITY"))
     await session.commit()
 
 
