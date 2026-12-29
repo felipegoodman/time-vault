@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     access_token_expire_minutes: int = 60 * 24
     admin_email: str | None = None
     admin_password: str | None = None
+    app_timezone: str = "America/Bogota"
 
 
 settings = Settings()

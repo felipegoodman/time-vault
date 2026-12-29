@@ -1,10 +1,16 @@
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from http import HTTPStatus
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
-from sqlalchemy import func, select, text
+from sqlalchemy import Date, cast, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.app_timezone import (
+    civil_day_end_utc,
+    civil_day_start_utc,
+    get_app_timezone_name,
+    today_in_app_tz,
+)
 from app.date_ranges import validate_inclusive_date_range
 from app.database import get_db
 from app.models import Project, ProjectMember, TimeEntry, User
@@ -23,14 +29,6 @@ from app.schemas import (
 from app.security import get_current_user
 
 router = APIRouter(prefix="/api/v1/track", tags=["track"])
-
-
-def _date_to_start(d: date) -> datetime:
-    return datetime.combine(d, time.min, tzinfo=timezone.utc)
-
-
-def _date_to_end(d: date) -> datetime:
-    return datetime.combine(d, time.max, tzinfo=timezone.utc)
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -375,7 +373,7 @@ async def get_history(
 ) -> HistoryResponse:
     if start_date is not None and end_date is not None:
         validate_inclusive_date_range(start_date, end_date)
-    elif end_date is not None and end_date > date.today():
+    elif end_date is not None and end_date > today_in_app_tz():
         raise _unprocessable("end_date cannot be after today")
 
     target_user_id = _target_user_id(user, user_id)
@@ -384,9 +382,9 @@ async def get_history(
     if project_id is not None:
         stmt = stmt.where(TimeEntry.project_id == project_id)
     if start_date is not None:
-        stmt = stmt.where(TimeEntry.start_time >= _date_to_start(start_date))
+        stmt = stmt.where(TimeEntry.start_time >= civil_day_start_utc(start_date))
     if end_date is not None:
-        stmt = stmt.where(TimeEntry.start_time <= _date_to_end(end_date))
+        stmt = stmt.where(TimeEntry.start_time <= civil_day_end_utc(end_date))
 
     offset = (page - 1) * page_size
     stmt = stmt.order_by(TimeEntry.start_time.desc()).limit(page_size).offset(offset)
@@ -407,9 +405,9 @@ async def analytics(
 ) -> list[AnalyticsItem]:
     validate_inclusive_date_range(start_date, end_date)
 
-    day_bucket = func.time_bucket(
-        text("INTERVAL '1 day'"),
-        TimeEntry.start_time,
+    day_bucket = cast(
+        func.timezone(get_app_timezone_name(), TimeEntry.start_time),
+        Date,
     ).label("day")
     stmt = (
         select(
@@ -419,8 +417,8 @@ async def analytics(
             func.coalesce(func.sum(TimeEntry.duration_seconds), 0).label("total_seconds"),
         )
         .where(TimeEntry.duration_seconds.is_not(None))
-        .where(TimeEntry.start_time >= _date_to_start(start_date))
-        .where(TimeEntry.start_time <= _date_to_end(end_date))
+        .where(TimeEntry.start_time >= civil_day_start_utc(start_date))
+        .where(TimeEntry.start_time <= civil_day_end_utc(end_date))
         .group_by(day_bucket, TimeEntry.project_id, TimeEntry.user_id)
         .order_by(day_bucket, TimeEntry.project_id, TimeEntry.user_id)
     )
@@ -435,7 +433,7 @@ async def analytics(
     result = await db.execute(stmt)
     rows = []
     for row in result.all():
-        day_value = row.day.date() if isinstance(row.day, datetime) else row.day
+        day_value = row.day
         rows.append(
             AnalyticsItem(
                 day=day_value,
@@ -459,9 +457,9 @@ async def daily_analytics(
     validate_inclusive_date_range(start_date, end_date)
 
     target_user_id = _target_user_id(user, user_id)
-    day_bucket = func.time_bucket(
-        text("INTERVAL '1 day'"),
-        TimeEntry.start_time,
+    day_bucket = cast(
+        func.timezone(get_app_timezone_name(), TimeEntry.start_time),
+        Date,
     ).label("day")
 
     stmt = (
@@ -472,8 +470,8 @@ async def daily_analytics(
             ),
         )
         .where(TimeEntry.user_id == target_user_id)
-        .where(TimeEntry.start_time >= _date_to_start(start_date))
-        .where(TimeEntry.start_time <= _date_to_end(end_date))
+        .where(TimeEntry.start_time >= civil_day_start_utc(start_date))
+        .where(TimeEntry.start_time <= civil_day_end_utc(end_date))
         .group_by(day_bucket)
         .order_by(day_bucket)
     )

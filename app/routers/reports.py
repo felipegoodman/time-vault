@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.app_timezone import civil_day_end_utc, civil_day_start_utc
 from app.date_ranges import validate_inclusive_date_range
 from app.database import get_db
 from app.models import Client, Project, TimeEntry, User
@@ -13,15 +14,7 @@ from app.security import require_admin
 
 router = APIRouter(prefix="/api/v1/reports", tags=["reports"])
 
-# A selected calendar span of 366 days runs from local midnight to the
-# following local end-of-day, which is just under 367 days of clock time.
-MAX_RANGE = timedelta(days=367)
-
-
-def _as_utc(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value
+MAX_RANGE_DAYS = 366
 
 
 def _duration_seconds(entry: TimeEntry) -> int:
@@ -34,27 +27,22 @@ def _duration_seconds(entry: TimeEntry) -> int:
 
 @router.get("/time-entries", response_model=list[ReportEntryOut])
 async def time_entry_report(
-    start: datetime = Query(...),
-    end: datetime = Query(...),
+    start_date: date = Query(...),
+    end_date: date = Query(...),
     client_id: int | None = None,
     project_id: int | None = None,
     db: AsyncSession = Depends(get_db),
     _: User = Depends(require_admin),
 ) -> list[ReportEntryOut]:
-    start = _as_utc(start)
-    end = _as_utc(end)
-    validate_inclusive_date_range(start.date(), end.date())
-    if end < start:
-        raise HTTPException(
-            status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
-            detail="end must be on or after start",
-        )
-    if end - start > MAX_RANGE:
+    validate_inclusive_date_range(start_date, end_date)
+    if (end_date - start_date).days > MAX_RANGE_DAYS:
         raise HTTPException(
             status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
             detail="Date range cannot exceed 366 days",
         )
 
+    start = civil_day_start_utc(start_date)
+    end = civil_day_end_utc(end_date)
     stmt = (
         select(TimeEntry, Project.name, Client.name)
         .join(Project, Project.id == TimeEntry.project_id)

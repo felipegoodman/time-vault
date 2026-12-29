@@ -107,7 +107,7 @@ class HistoryResponse(BaseModel):
 
 
 class DailyAnalyticsItem(BaseModel):
-    day: datetime
+    day: date
     total_seconds: int
 
 

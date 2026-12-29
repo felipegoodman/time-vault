@@ -4,6 +4,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.app_timezone import get_app_timezone_name
 from app.database import engine
 from app.responses import ApiResponseMiddleware, http_error, validation_error
 from app.routers.auth import ensure_admin_user, router as auth_router, users_router
@@ -16,6 +17,7 @@ from app.routers.ws import router as ws_router
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    print(f"APP_TIMEZONE={get_app_timezone_name()}")
     await ensure_admin_user()
     yield
     await engine.dispose()
